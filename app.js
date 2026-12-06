@@ -133,7 +133,7 @@ export function createApp(config, { fetchImpl = fetch, now = Date.now, log = con
 
   async function send({ type, threadId, message }) {
     if (!config.allowed.has(`${type}:${threadId}`)) {
-      return [403, `❌ ${type}:${threadId} không có trong ALLOWED_THREADS.`];
+      return [403, {code: 403, message: `❌ ${type}:${threadId} không có trong ALLOWED_THREADS.`}];
     }
 
     for (const [key, sentAt] of recent) {
@@ -142,13 +142,13 @@ export function createApp(config, { fetchImpl = fetch, now = Date.now, log = con
     const key = sha256(`${type}\n${threadId}\n${message}`).toString("hex");
     if (recent.has(key)) {
       return recent.get(key) === null
-        ? [409, "⏳ Tin này đang được gửi. Đợi một chút rồi kiểm tra Zalo."]
-        : [200, "⚠️ Tin y hệt đã gửi trong 5 phút qua nên không gửi lại."];
+        ? [409, {code: 409, message: "⏳ Tin này đang được gửi. Đợi một chút rồi kiểm tra Zalo."}]
+        : [200, {code: 200, message: "⚠️ Tin y hệt đã gửi trong 5 phút qua nên không gửi lại."}];
     }
 
     while (attempts.length && now() - attempts[0] >= HOUR) attempts.shift();
     if (attempts.length >= config.maxPerHour) {
-      return [429, `❌ Đã đạt giới hạn ${config.maxPerHour} lần gửi mỗi giờ.`];
+      return [429, {code: 429, message: `❌ Đã đạt giới hạn ${config.maxPerHour} lần gửi mỗi giờ.`}];
     }
     attempts.push(now());
     recent.set(key, null);
@@ -162,7 +162,7 @@ export function createApp(config, { fetchImpl = fetch, now = Date.now, log = con
       log(`Đăng nhập lỗi: ${describe(error)}`);
       return [
         502,
-        "❌ Chưa gửi: không đăng nhập được Zalo. Nếu vẫn lỗi, cập nhật ZALO_COOKIE, ZALO_IMEI, ZALO_USER_AGENT trên Render.",
+        {code: 502, message: "❌ Chưa gửi: không đăng nhập được Zalo. Nếu vẫn lỗi, cập nhật ZALO_COOKIE, ZALO_IMEI, ZALO_USER_AGENT trên Render."},
       ];
     }
 
@@ -174,24 +174,24 @@ export function createApp(config, { fetchImpl = fetch, now = Date.now, log = con
       log(`Gửi lỗi: ${describe(error)}`);
       // Chỉ khi chính Zalo trả mã lỗi mới chắc chắn là chưa gửi
       return error?.name === "ZcaApiError" && typeof error.code === "number"
-        ? [502, `❌ Zalo từ chối, tin chưa được gửi (mã ${error.code}).`]
-        : [502, "⚠️ Không rõ tin đã gửi hay chưa. Mở Zalo kiểm tra trước khi chạy lại."];
+        ? [502, {code: 502, message: `❌ Zalo từ chối, tin chưa được gửi (mã ${error.code}).`}]
+        : [502, {code: 502, message: "⚠️ Không rõ tin đã gửi hay chưa. Mở Zalo kiểm tra trước khi chạy lại."}];
     }
 
     recent.set(key, now());
     log(`Đã gửi: ${type} …${threadId.slice(-4)}`);
-    return [200, "✅ Đã gửi."];
+    return [200, {code: 200, message: "✅ Đã gửi."}];
   }
 
   async function handle(req) {
     const route = req.url.split("?")[0];
-    if (route === "/health" && (req.method === "GET" || req.method === "HEAD")) return [200, "READY"];
-    if (route !== "/send") return [404, "Không tìm thấy."];
-    if (req.method !== "POST") return [405, "Dùng phương thức POST."];
+    if (route === "/health" && (req.method === "GET" || req.method === "HEAD")) return [200, {code: 200, message: "READY"}];
+    if (route !== "/send") return [404, {code: 404, message: "Không tìm thấy."}];
+    if (req.method !== "POST") return [405, {code: 405, message: "Dùng phương thức POST."}];
 
     // Xác thực trước khi đọc body
     const token = /^bearer\s+(.+)$/i.exec(req.headers.authorization ?? "")?.[1].trim() ?? "";
-    if (!crypto.timingSafeEqual(sha256(token), keyHash)) return [401, "❌ Sai hoặc thiếu API key."];
+    if (!crypto.timingSafeEqual(sha256(token), keyHash)) return [401, {code: 401, message: "❌ Sai hoặc thiếu API key."}];
 
     const chunks = [];
     let size = 0;
@@ -199,10 +199,10 @@ export function createApp(config, { fetchImpl = fetch, now = Date.now, log = con
       size += chunk.length;
       if (size <= BODY_LIMIT) chunks.push(chunk);
     }
-    if (size > BODY_LIMIT) return [413, "❌ Nội dung quá lớn."];
+    if (size > BODY_LIMIT) return [413, {code: 413, message: "❌ Nội dung quá lớn."}];
 
     const body = parseSendBody(Buffer.concat(chunks).toString("utf8"));
-    return body.error ? [400, `❌ ${body.error}`] : send(body);
+    return body.error ? [400, {code: 400, message: `❌ ${body.error}`}] : send(body);
   }
 
   const server = http.createServer(async (req, res) => {
@@ -212,14 +212,14 @@ export function createApp(config, { fetchImpl = fetch, now = Date.now, log = con
       [status, text] = await handle(req);
     } catch (error) {
       log(`Lỗi server: ${describe(error)}`);
-      [status, text] = [500, "❌ Lỗi server."];
+      [status, text] = [500, {code: 500, message: "❌ Lỗi server."}];
     }
     res.writeHead(status, {
-      "content-type": "text/plain; charset=utf-8",
+      "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
       "x-content-type-options": "nosniff",
     });
-    res.end(text);
+    res.end(JSON.stringify(text));
   });
   server.keepAliveTimeout = 120_000; // giữ kết nối lâu hơn proxy phía trước
   return server;
