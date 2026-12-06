@@ -191,7 +191,7 @@ export function createApp(config, { fetchImpl = fetch, now = Date.now, log = con
 
     // Xác thực trước khi đọc body
     const token = /^bearer\s+(.+)$/i.exec(req.headers.authorization ?? "")?.[1].trim() ?? "";
-    console.log(token, keyHash);
+    console.log(sha256(token), keyHash);
     if (!crypto.timingSafeEqual(sha256(token), keyHash)) return [401, "❌ Sai hoặc thiếu API key."];
 
     const chunks = [];
