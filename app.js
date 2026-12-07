@@ -143,7 +143,7 @@ export function createApp(config, { fetchImpl = fetch, now = Date.now, log = con
     if (recent.has(key)) {
       return recent.get(key) === null
         ? [409, {code: 409, message: "⏳ Tin này đang được gửi. Đợi một chút rồi kiểm tra Zalo."}]
-        : [200, {code: 200, message: "⚠️ Tin y hệt đã gửi trong 5 phút qua nên không gửi lại."}];
+        : [208, {code: 208, message: "⚠️ Tin y hệt đã gửi trong 5 phút qua nên không gửi lại."}];
     }
 
     while (attempts.length && now() - attempts[0] >= HOUR) attempts.shift();
@@ -161,8 +161,8 @@ export function createApp(config, { fetchImpl = fetch, now = Date.now, log = con
       recent.delete(key);
       log(`Đăng nhập lỗi: ${describe(error)}`);
       return [
-        502,
-        {code: 502, message: "❌ Chưa gửi: không đăng nhập được Zalo. Nếu vẫn lỗi, cập nhật ZALO_COOKIE, ZALO_IMEI, ZALO_USER_AGENT trên Render."},
+        503,
+        {code: 503, message: "❌ Chưa gửi: không đăng nhập được Zalo. Nếu vẫn lỗi, cập nhật ZALO_COOKIE, ZALO_IMEI, ZALO_USER_AGENT trên Render."},
       ];
     }
 
@@ -175,7 +175,7 @@ export function createApp(config, { fetchImpl = fetch, now = Date.now, log = con
       // Chỉ khi chính Zalo trả mã lỗi mới chắc chắn là chưa gửi
       return error?.name === "ZcaApiError" && typeof error.code === "number"
         ? [502, {code: 502, message: `❌ Zalo từ chối, tin chưa được gửi (mã ${error.code}).`}]
-        : [502, {code: 502, message: "⚠️ Không rõ tin đã gửi hay chưa. Mở Zalo kiểm tra trước khi chạy lại."}];
+        : [504, {code: 504, message: "⚠️ Không rõ tin đã gửi hay chưa. Mở Zalo kiểm tra trước khi chạy lại."}];
     }
 
     recent.set(key, now());

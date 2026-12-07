@@ -2,13 +2,12 @@
   "name": "zalo_bot_from_iOS_shortcuts",
   "version": "0.0.0",
   "type": "module",
-  "private": "true",
+  "private": true,
   "engines": { "node": ">=22 <25" },
   "scripts": {
     "start": "node index.js"
   },
   "dependencies": {
-    "express": "^4.19.2",
     "zca-js": "latest"
   }
 }
