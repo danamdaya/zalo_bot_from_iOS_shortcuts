@@ -58,6 +58,12 @@ export function loadConfig(env) {
     throw new Error("MAX_SENDS_PER_HOUR phải là số nguyên dương");
   }
 
+  // /typing có hạn mức riêng để không ăn vào hạn mức gửi tin
+  const maxTypingPerHour = Number(read("ZALO_MAX_TYPING_PER_HOUR") || 60);
+  if (!Number.isInteger(maxTypingPerHour) || maxTypingPerHour < 1) {
+    throw new Error("MAX_TYPING_PER_HOUR phải là số nguyên dương");
+  }
+
   const names = cookies.map((c) => c.key || c.name);
   const missing = ["zpsid", "zpw_sek"].filter((name) => !names.includes(name));
 
@@ -68,14 +74,15 @@ export function loadConfig(env) {
     userAgent,
     allowed: new Set(entries),
     maxPerHour,
+    maxTypingPerHour,
     // Các chuỗi phải che nếu lọt vào thông báo lỗi
     secrets: [apiKey, imei, ...cookies.map((c) => c.value)].filter((s) => s.length >= 6),
     warnings: missing.length ? [`ZALO_COOKIE thiếu ${missing.join(", ")}: có thể đăng nhập thất bại`] : [],
   };
 }
 
-/** Kiểm tra body của POST /send. */
-export function parseSendBody(raw) {
+/** Đọc body JSON và lấy type + threadId, dùng chung cho /send và /typing. */
+function parseTarget(raw) {
   let data;
   try {
     data = JSON.parse(raw);
@@ -89,12 +96,20 @@ export function parseSendBody(raw) {
   const fields = Object.fromEntries(Object.entries(data).map(([k, v]) => [k.trim().toLowerCase(), v]));
   const type = typeof fields.type === "string" ? fields.type.trim().toLowerCase() : "";
   const threadId = typeof fields.threadid === "string" ? fields.threadid.trim() : "";
-  const { message } = fields;
 
   if (type !== "user" && type !== "group") return { error: 'type phải là "user" hoặc "group".' };
   if (!/^\d{1,25}$/.test(threadId)) {
     return { error: "threadId phải là dãy chữ số, nhập với kiểu Văn bản (không dùng kiểu Số)." };
   }
+  return { fields, type, threadId };
+}
+
+/** Kiểm tra body của POST /send. */
+export function parseSendBody(raw) {
+  const target = parseTarget(raw);
+  if (target.error) return target;
+  const { type, threadId, fields: { message } } = target;
+
   if (typeof message !== "string" || !message.trim()) {
     return { error: "message đang trống hoặc không phải kiểu Văn bản." };
   }
@@ -102,9 +117,16 @@ export function parseSendBody(raw) {
   return { type, threadId, message };
 }
 
+/** Kiểm tra body của POST /typing: chỉ cần type và threadId, các trường khác bỏ qua. */
+export function parseTypingBody(raw) {
+  const { type, threadId, error } = parseTarget(raw);
+  return error ? { error } : { type, threadId };
+}
+
 export function createApp(config, { fetchImpl = fetch, now = Date.now, log = console.log, zaloTimeout = 20_000 } = {}) {
   const keyHash = sha256(config.apiKey);
   const attempts = []; // thời điểm các lần gửi trong 1 giờ qua
+  const typingAttempts = []; // như trên nhưng cho /typing, tính riêng
   const recent = new Map(); // mã băm của tin -> thời điểm gửi xong (null = đang gửi)
   let session = null; // Promise<API> của zca-js
 
@@ -183,10 +205,56 @@ export function createApp(config, { fetchImpl = fetch, now = Date.now, log = con
     return [200, {code: 200, message: "✅ Đã gửi."}];
   }
 
+  // Báo "đang nhập". Không cần chống gửi trùng như tin nhắn (gọi lại chỉ làm chỉ báo hiện lại),
+  // nên chỉ có allowlist và hạn mức riêng.
+  async function typing({ type, threadId }) {
+    if (!config.allowed.has(`${type}:${threadId}`)) {
+      return [403, {code: 403, message: `❌ ${type}:${threadId} không có trong ALLOWED_THREADS.`}];
+    }
+
+    while (typingAttempts.length && now() - typingAttempts[0] >= HOUR) typingAttempts.shift();
+    if (typingAttempts.length >= config.maxTypingPerHour) {
+      return [429, {code: 429, message: `❌ Đã đạt giới hạn ${config.maxTypingPerHour} lần báo đang nhập mỗi giờ.`}];
+    }
+    typingAttempts.push(now());
+
+    const current = getSession();
+    let api;
+    try {
+      api = await current;
+    } catch (error) {
+      log(`Đăng nhập lỗi: ${describe(error)}`);
+      return [
+        503,
+        {code: 503, message: "❌ Không đăng nhập được Zalo. Nếu vẫn lỗi, cập nhật ZALO_COOKIE, ZALO_IMEI, ZALO_USER_AGENT trên Render."},
+      ];
+    }
+
+    try {
+      await api.sendTypingEvent(threadId, type === "group" ? ThreadType.Group : ThreadType.User);
+    } catch (error) {
+      if (session === current) session = null; // lần sau đăng nhập lại
+      log(`Báo đang nhập lỗi: ${describe(error)}`);
+      return error?.name === "ZcaApiError" && typeof error.code === "number"
+        ? [502, {code: 502, message: `❌ Zalo từ chối (mã ${error.code}).`}]
+        : [504, {code: 504, message: "⚠️ Không báo được đang nhập, có thể do mạng hoặc Zalo không phản hồi. Thử lại sau."}];
+    }
+
+    log(`Đã báo đang nhập: ${type} …${threadId.slice(-4)}`);
+    return [200, {code: 200, message: "✅ Đã báo đang nhập."}];
+  }
+
+  // đường dẫn -> [hàm kiểm tra body, hàm xử lý]
+  const endpoints = new Map([
+    ["/send", [parseSendBody, send]],
+    ["/typing", [parseTypingBody, typing]],
+  ]);
+
   async function handle(req) {
     const route = req.url.split("?")[0];
     if (route === "/health" && (req.method === "GET" || req.method === "HEAD")) return [200, {code: 200, message: "READY"}];
-    if (route !== "/send") return [404, {code: 404, message: "Không tìm thấy."}];
+    const endpoint = endpoints.get(route);
+    if (!endpoint) return [404, {code: 404, message: "Không tìm thấy."}];
     if (req.method !== "POST") return [405, {code: 405, message: "Dùng phương thức POST."}];
 
     // Xác thực trước khi đọc body
@@ -201,8 +269,9 @@ export function createApp(config, { fetchImpl = fetch, now = Date.now, log = con
     }
     if (size > BODY_LIMIT) return [413, {code: 413, message: "❌ Nội dung quá lớn."}];
 
-    const body = parseSendBody(Buffer.concat(chunks).toString("utf8"));
-    return body.error ? [400, {code: 400, message: `❌ ${body.error}`}] : send(body);
+    const [parse, run] = endpoint;
+    const body = parse(Buffer.concat(chunks).toString("utf8"));
+    return body.error ? [400, {code: 400, message: `❌ ${body.error}`}] : run(body);
   }
 
   const server = http.createServer(async (req, res) => {
