@@ -1,13 +1,19 @@
 import crypto from "node:crypto";
 import http from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
 import { ThreadType, Zalo } from "zca-js";
 
 const BODY_LIMIT = 16 * 1024; // byte
 const MESSAGE_LIMIT = 2000; // ký tự
 const DUPLICATE_WINDOW = 5 * 60_000;
 const HOUR = 60 * 60_000;
+const TYPING_INTERVAL = 1000; // Zalo gửi một sự kiện "đang nhập" mỗi giây khi đang gõ
+const DEFAULT_MAX_TYPING_SECONDS = 30;
 
 const sha256 = (value) => crypto.createHash("sha256").update(value).digest();
+
+// Chờ `ms` mili giây; nếu `signal` bị huỷ thì dậy sớm, không báo lỗi
+const defaultSleep = (ms, signal) => delay(ms, undefined, { signal }).catch(() => {});
 
 /** Đọc và kiểm tra biến môi trường. Ném lỗi nếu cấu hình sai. */
 export function loadConfig(env) {
@@ -63,6 +69,11 @@ export function loadConfig(env) {
   if (!Number.isInteger(maxTypingPerHour) || maxTypingPerHour < 1) {
     throw new Error("MAX_TYPING_PER_HOUR phải là số nguyên dương");
   }
+  // Mỗi lần gọi /typing được báo tối đa bao nhiêu giây (request bị giữ mở suốt thời gian đó)
+  const maxTypingSeconds = Number(read("ZALO_MAX_TYPING_SECONDS") || DEFAULT_MAX_TYPING_SECONDS);
+  if (!Number.isInteger(maxTypingSeconds) || maxTypingSeconds < 1) {
+    throw new Error("MAX_TYPING_SECONDS phải là số nguyên dương");
+  }
 
   const names = cookies.map((c) => c.key || c.name);
   const missing = ["zpsid", "zpw_sek"].filter((name) => !names.includes(name));
@@ -75,6 +86,7 @@ export function loadConfig(env) {
     allowed: new Set(entries),
     maxPerHour,
     maxTypingPerHour,
+    maxTypingSeconds,
     // Các chuỗi phải che nếu lọt vào thông báo lỗi
     secrets: [apiKey, imei, ...cookies.map((c) => c.value)].filter((s) => s.length >= 6),
     warnings: missing.length ? [`ZALO_COOKIE thiếu ${missing.join(", ")}: có thể đăng nhập thất bại`] : [],
@@ -117,16 +129,29 @@ export function parseSendBody(raw) {
   return { type, threadId, message };
 }
 
-/** Kiểm tra body của POST /typing: chỉ cần type và threadId, các trường khác bỏ qua. */
-export function parseTypingBody(raw) {
-  const { type, threadId, error } = parseTarget(raw);
-  return error ? { error } : { type, threadId };
+/** Kiểm tra body của POST /typing: cần type, threadId và duration (số giây), các trường khác bỏ qua. */
+export function parseTypingBody(raw, maxSeconds = DEFAULT_MAX_TYPING_SECONDS) {
+  const target = parseTarget(raw);
+  if (target.error) return target;
+  const { type, threadId, fields: { duration } } = target;
+
+  // Phím tắt có thể gửi duration dạng số hoặc văn bản ("5", hoặc "2,5" trên máy đặt tiếng Việt)
+  const text = typeof duration === "string" ? duration.trim().replace(",", ".") : "";
+  const seconds = typeof duration === "number" ? duration : /^\d+(\.\d+)?$/.test(text) ? Number(text) : NaN;
+  if (!(seconds >= 1 && seconds <= maxSeconds)) {
+    return { error: `duration phải là số giây từ 1 đến ${maxSeconds}, ví dụ 5.` };
+  }
+  return { type, threadId, seconds };
 }
 
-export function createApp(config, { fetchImpl = fetch, now = Date.now, log = console.log, zaloTimeout = 20_000 } = {}) {
+export function createApp(
+  config,
+  { fetchImpl = fetch, now = Date.now, log = console.log, zaloTimeout = 20_000, sleep = defaultSleep } = {},
+) {
   const keyHash = sha256(config.apiKey);
   const attempts = []; // thời điểm các lần gửi trong 1 giờ qua
-  const typingAttempts = []; // như trên nhưng cho /typing, tính riêng
+  const typingAttempts = []; // như trên nhưng cho /typing (đếm số lần gọi, không đếm từng sự kiện), tính riêng
+  const typingNow = new Set(); // "type:threadId" đang chạy vòng báo "đang nhập"
   const recent = new Map(); // mã băm của tin -> thời điểm gửi xong (null = đang gửi)
   let session = null; // Promise<API> của zca-js
 
@@ -205,11 +230,16 @@ export function createApp(config, { fetchImpl = fetch, now = Date.now, log = con
     return [200, {code: 200, message: "✅ Đã gửi."}];
   }
 
-  // Báo "đang nhập". Không cần chống gửi trùng như tin nhắn (gọi lại chỉ làm chỉ báo hiện lại),
-  // nên chỉ có allowlist và hạn mức riêng.
-  async function typing({ type, threadId }) {
-    if (!config.allowed.has(`${type}:${threadId}`)) {
-      return [403, {code: 403, message: `❌ ${type}:${threadId} không có trong ALLOWED_THREADS.`}];
+  // Báo "đang nhập" như Zalo: mỗi giây một sự kiện, kéo dài `seconds` giây. Request được giữ mở tới khi xong
+  // (Phím tắt có thể gọi /send ngay sau đó), và huỷ request giữa chừng thì dừng ngay.
+  async function typing({ type, threadId, seconds }, signal) {
+    const target = `${type}:${threadId}`;
+    if (!config.allowed.has(target)) {
+      return [403, {code: 403, message: `❌ ${target} không có trong ALLOWED_THREADS.`}];
+    }
+    // Mỗi cuộc trò chuyện chỉ chạy một vòng, nếu không sự kiện bị gửi dồn gấp đôi mỗi giây
+    if (typingNow.has(target)) {
+      return [409, {code: 409, message: "⏳ Đang báo đang nhập cho cuộc trò chuyện này. Đợi xong rồi gọi lại."}];
     }
 
     while (typingAttempts.length && now() - typingAttempts[0] >= HOUR) typingAttempts.shift();
@@ -218,39 +248,60 @@ export function createApp(config, { fetchImpl = fetch, now = Date.now, log = con
     }
     typingAttempts.push(now());
 
-    const current = getSession();
-    let api;
+    typingNow.add(target);
     try {
-      api = await current;
-    } catch (error) {
-      log(`Đăng nhập lỗi: ${describe(error)}`);
-      return [
-        503,
-        {code: 503, message: "❌ Không đăng nhập được Zalo. Nếu vẫn lỗi, cập nhật ZALO_COOKIE, ZALO_IMEI, ZALO_USER_AGENT trên Render."},
-      ];
-    }
+      const current = getSession();
+      let api;
+      try {
+        api = await current;
+      } catch (error) {
+        log(`Đăng nhập lỗi: ${describe(error)}`);
+        return [
+          503,
+          {code: 503, message: "❌ Không đăng nhập được Zalo. Nếu vẫn lỗi, cập nhật ZALO_COOKIE, ZALO_IMEI, ZALO_USER_AGENT trên Render."},
+        ];
+      }
 
-    try {
-      await api.sendTypingEvent(threadId, type === "group" ? ThreadType.Group : ThreadType.User);
-    } catch (error) {
-      if (session === current) session = null; // lần sau đăng nhập lại
-      log(`Báo đang nhập lỗi: ${describe(error)}`);
-      return error?.name === "ZcaApiError" && typeof error.code === "number"
-        ? [502, {code: 502, message: `❌ Zalo từ chối (mã ${error.code}).`}]
-        : [504, {code: 504, message: "⚠️ Không báo được đang nhập, có thể do mạng hoặc Zalo không phản hồi. Thử lại sau."}];
-    }
+      const count = Math.ceil(seconds);
+      const end = now() + seconds * 1000;
+      const threadType = type === "group" ? ThreadType.Group : ThreadType.User;
+      let sent = 0;
+      try {
+        // `now() < end` chặn trường hợp Zalo phản hồi chậm làm vòng lặp kéo dài quá `seconds`
+        while (sent < count && now() < end && !signal.aborted) {
+          const tick = now();
+          await api.sendTypingEvent(threadId, threadType);
+          sent++;
+          // Trừ thời gian gọi Zalo để giữ nhịp đúng 1 giây/lần; lần cuối chờ cho tròn `seconds`
+          const wait = Math.min(TYPING_INTERVAL - (now() - tick), end - now());
+          if (wait > 0) await sleep(wait, signal);
+        }
+      } catch (error) {
+        if (session === current) session = null; // lần sau đăng nhập lại
+        log(`Báo đang nhập lỗi sau ${sent}/${count} lần: ${describe(error)}`);
+        return error?.name === "ZcaApiError" && typeof error.code === "number"
+          ? [502, {code: 502, message: `❌ Zalo từ chối (mã ${error.code}), mới báo được ${sent}/${count} lần.`}]
+          : [504, {code: 504, message: `⚠️ Không báo được đang nhập (mới ${sent}/${count} lần), có thể do mạng hoặc Zalo không phản hồi. Thử lại sau.`}];
+      }
 
-    log(`Đã báo đang nhập: ${type} …${threadId.slice(-4)}`);
-    return [200, {code: 200, message: "✅ Đã báo đang nhập."}];
+      if (signal.aborted) {
+        log(`Dừng báo đang nhập vì client ngắt kết nối: ${type} …${threadId.slice(-4)}, ${sent}/${count} lần`);
+        return [499, {code: 499, message: "Client đã ngắt kết nối nên dừng báo đang nhập."}];
+      }
+      log(`Đã báo đang nhập: ${type} …${threadId.slice(-4)}, ${sent} lần trong ${seconds} giây`);
+      return [200, {code: 200, message: `✅ Đã báo đang nhập ${seconds} giây.`}];
+    } finally {
+      typingNow.delete(target);
+    }
   }
 
   // đường dẫn -> [hàm kiểm tra body, hàm xử lý]
   const endpoints = new Map([
     ["/send", [parseSendBody, send]],
-    ["/typing", [parseTypingBody, typing]],
+    ["/typing", [(raw) => parseTypingBody(raw, config.maxTypingSeconds), typing]],
   ]);
 
-  async function handle(req) {
+  async function handle(req, signal) {
     const route = req.url.split("?")[0];
     if (route === "/health" && (req.method === "GET" || req.method === "HEAD")) return [200, {code: 200, message: "READY"}];
     const endpoint = endpoints.get(route);
@@ -271,14 +322,19 @@ export function createApp(config, { fetchImpl = fetch, now = Date.now, log = con
 
     const [parse, run] = endpoint;
     const body = parse(Buffer.concat(chunks).toString("utf8"));
-    return body.error ? [400, {code: 400, message: `❌ ${body.error}`}] : run(body);
+    return body.error ? [400, {code: 400, message: `❌ ${body.error}`}] : run(body, signal);
   }
 
   const server = http.createServer(async (req, res) => {
+    // Client ngắt kết nối giữa chừng (huỷ Phím tắt, mất mạng) thì dừng việc chạy dài như /typing
+    const aborted = new AbortController();
+    res.on("close", () => {
+      if (!res.writableFinished) aborted.abort();
+    });
     let status;
     let text;
     try {
-      [status, text] = await handle(req);
+      [status, text] = await handle(req, aborted.signal);
     } catch (error) {
       log(`Lỗi server: ${describe(error)}`);
       [status, text] = [500, {code: 500, message: "❌ Lỗi server."}];
