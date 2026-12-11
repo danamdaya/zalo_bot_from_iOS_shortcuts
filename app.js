@@ -297,6 +297,12 @@ export function createApp(
 
   // đường dẫn -> [hàm kiểm tra body, hàm xử lý]
   const endpoints = new Map([
+    ["/send", ["POST", parseSendBody, send]],
+    ["/typing", ["POST", (raw) => parseTypingBody(raw, config.maxTypingSeconds), typing]],
+    ["/get-all-friends", ["GET", parsePage, withZalo(contacts.friends)]],
+    ["/get-all-groups", ["GET", parsePage, withZalo(contacts.groups)]],
+    ["/search", ["GET", parseSearchQuery, withZalo(contacts.search)]],
+    ["/check-allowed-threads", ["POST", parseCheckBody, withZalo(contacts.checkAllowed)]],
     ["/send", [parseSendBody, send]],
     ["/typing", [(raw) => parseTypingBody(raw, config.maxTypingSeconds), typing]],
   ]);
@@ -305,7 +311,6 @@ export function createApp(
     const route = req.url.split("?")[0];
     if (route === "/health" && (req.method === "GET" || req.method === "HEAD")) return [200, {code: 200, message: "READY"}];
     const endpoint = endpoints.get(route);
-    console.log(endpoints);
     if (!endpoint) return [404, {code: 404, message: "Không tìm thấy."}];
     if (req.method !== "POST") return [405, {code: 405, message: "Dùng phương thức POST."}];
 
