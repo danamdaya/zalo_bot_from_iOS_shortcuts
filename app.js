@@ -391,7 +391,6 @@ export function createApp(
     const route = req.url.split("?")[0];
     if (route === "/health" && (req.method === "GET" || req.method === "HEAD")) return [200, {code: 200, message: "READY"}];
     const endpoint = endpoints.get(route);
-    console.log(endpoints);
     if (!endpoint) return [404, {code: 404, message: "Không tìm thấy."}];
     const [method, parse, run] = endpoint;
     if (req.method !== method) return [405, {code: 405, message: `Dùng phương thức ${method}.`}];
