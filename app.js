@@ -384,6 +384,7 @@ export function createApp(
     ["/get-all-friends", ["GET", parsePage, withZalo(contacts.friends)]],
     ["/get-all-groups", ["GET", parsePage, withZalo(contacts.groups)]],
     ["/search", ["GET", parseSearchQuery, withZalo(contacts.search)]],
+    
     ["/check-allowed-threads", ["POST", parseCheckBody, withZalo(contacts.checkAllowed)]],
   ]);
 
