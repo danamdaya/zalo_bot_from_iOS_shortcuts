@@ -8,7 +8,6 @@
     "start": "node index.js"
   },
   "dependencies": {
-    "sharp": "^0.35.5",
     "zca-js": "latest"
   }
 }
