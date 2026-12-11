@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { ThreadType, Zalo } from "zca-js";
+import { createContacts } from "./contacts.js";
 
 const BODY_LIMIT = 16 * 1024; // byte
 const MESSAGE_LIMIT = 2000; // ký tự
@@ -9,6 +10,7 @@ const DUPLICATE_WINDOW = 5 * 60_000;
 const HOUR = 60 * 60_000;
 const TYPING_INTERVAL = 1000; // Zalo gửi một sự kiện "đang nhập" mỗi giây khi đang gõ
 const DEFAULT_MAX_TYPING_SECONDS = 30;
+const MAX_CHECK_IDS = 100;
 
 const sha256 = (value) => crypto.createHash("sha256").update(value).digest();
 
@@ -75,6 +77,12 @@ export function loadConfig(env) {
     throw new Error("MAX_TYPING_SECONDS phải là số nguyên dương");
   }
 
+  // Hạn mức tra người lạ theo số điện thoại / username trong /search
+  const maxLookupsPerHour = Number(read("ZALO_MAX_LOOKUPS_PER_HOUR") || 20);
+  if (!Number.isInteger(maxLookupsPerHour) || maxLookupsPerHour < 1) {
+    throw new Error("MAX_LOOKUPS_PER_HOUR phải là số nguyên dương");
+  }
+
   const names = cookies.map((c) => c.key || c.name);
   const missing = ["zpsid", "zpw_sek"].filter((name) => !names.includes(name));
 
@@ -87,14 +95,15 @@ export function loadConfig(env) {
     maxPerHour,
     maxTypingPerHour,
     maxTypingSeconds,
+    maxLookupsPerHour,
     // Các chuỗi phải che nếu lọt vào thông báo lỗi
     secrets: [apiKey, imei, ...cookies.map((c) => c.value)].filter((s) => s.length >= 6),
     warnings: missing.length ? [`ZALO_COOKIE thiếu ${missing.join(", ")}: có thể đăng nhập thất bại`] : [],
   };
 }
 
-/** Đọc body JSON và lấy type + threadId, dùng chung cho /send và /typing. */
-function parseTarget(raw) {
+/** Đọc body JSON thành các trường, tên trường đổi về chữ thường. */
+function parseFields(raw) {
   let data;
   try {
     data = JSON.parse(raw);
@@ -105,7 +114,13 @@ function parseTarget(raw) {
     return { error: "Body phải là một đối tượng JSON." };
   }
   // iPhone hay tự viết hoa chữ đầu nên tên trường không phân biệt hoa thường
-  const fields = Object.fromEntries(Object.entries(data).map(([k, v]) => [k.trim().toLowerCase(), v]));
+  return { fields: Object.fromEntries(Object.entries(data).map(([k, v]) => [k.trim().toLowerCase(), v])) };
+}
+
+/** Lấy type + threadId trong body, dùng chung cho /send và /typing. */
+function parseTarget(raw) {
+  const { fields, error } = parseFields(raw);
+  if (error) return { error };
   const type = typeof fields.type === "string" ? fields.type.trim().toLowerCase() : "";
   const threadId = typeof fields.threadid === "string" ? fields.threadid.trim() : "";
 
@@ -142,6 +157,47 @@ export function parseTypingBody(raw, maxSeconds = DEFAULT_MAX_TYPING_SECONDS) {
     return { error: `duration phải là số giây từ 1 đến ${maxSeconds}, ví dụ 5.` };
   }
   return { type, threadId, seconds };
+}
+
+/** Kiểm tra ?page= của GET /get-all-friends và /get-all-groups, bỏ trống là trang 1. */
+export function parsePage(query) {
+  const text = (query.get("page") ?? "").trim() || "1";
+  if (!/^[1-9]\d{0,5}$/.test(text)) return { error: "page phải là số nguyên từ 1 trở lên." };
+  return { page: Number(text) };
+}
+
+/** Kiểm tra ?q= (và ?page=) của GET /search. */
+export function parseSearchQuery(query) {
+  // Trong Zalo, gõ "@abc" là tìm theo username
+  const q = (query.get("q") ?? "").trim().replace(/^@/, "");
+  if (!q) return { error: "Thiếu từ khoá q, ví dụ /search?q=Lan." };
+  if (q.length > 100) return { error: "q dài quá 100 ký tự." };
+  const { page, error } = parsePage(query);
+  return error ? { error } : { q, page };
+}
+
+/** Kiểm tra body của POST /check-allowed-threads. Mỗi id có dạng 123, user:123 hoặc group:456. */
+export function parseCheckBody(raw) {
+  const { fields, error } = parseFields(raw);
+  if (error) return { error };
+  const value = fields.threadids ?? fields.threadid ?? [];
+  const list = Array.isArray(value) ? value : [value];
+  // ID Zalo quá dài nên kiểu Số làm sai các chữ số cuối
+  if (!list.every((item) => typeof item === "string")) {
+    return { error: "threadIds phải là Văn bản hoặc Mảng các Văn bản (không dùng kiểu Số)." };
+  }
+  // Một chuỗi có thể chứa nhiều id, cách nhau bằng dấu phẩy, xuống dòng hoặc khoảng trắng
+  const tokens = [...new Set(list.join(",").toLowerCase().split(/[\s,;]+/).filter(Boolean))];
+  if (!tokens.length) return { error: "threadIds đang trống." };
+  if (tokens.length > MAX_CHECK_IDS) return { error: `threadIds tối đa ${MAX_CHECK_IDS} mục.` };
+
+  const threads = [];
+  for (const token of tokens) {
+    const match = /^(?:(user|group):)?(\d{1,25})$/.exec(token);
+    if (!match) return { error: `"${token.slice(0, 40)}" sai, đúng dạng là 123, user:123 hoặc group:456.` };
+    threads.push({ type: match[1] ?? null, id: match[2] });
+  }
+  return { threads };
 }
 
 export function createApp(
@@ -295,10 +351,40 @@ export function createApp(
     }
   }
 
-  // đường dẫn -> [hàm kiểm tra body, hàm xử lý]
+  // Cho các endpoint đọc dữ liệu: đăng nhập rồi chạy `run(api, input)`, đổi lỗi Zalo thành mã HTTP
+  const withZalo = (run) => async (input) => {
+    const current = getSession();
+    let api;
+    try {
+      api = await current;
+    } catch (error) {
+      log(`Đăng nhập lỗi: ${describe(error)}`);
+      return [
+        503,
+        {code: 503, message: "❌ Không đăng nhập được Zalo. Nếu vẫn lỗi, cập nhật ZALO_COOKIE, ZALO_IMEI, ZALO_USER_AGENT trên Render."},
+      ];
+    }
+    try {
+      return await run(api, input);
+    } catch (error) {
+      if (session === current) session = null; // lần sau đăng nhập lại
+      log(`Lấy dữ liệu lỗi: ${describe(error)}`);
+      return error?.name === "ZcaApiError" && typeof error.code === "number"
+        ? [502, {code: 502, message: `❌ Zalo từ chối (mã ${error.code}).`}]
+        : [504, {code: 504, message: "⚠️ Không lấy được dữ liệu, có thể do mạng hoặc Zalo không phản hồi. Thử lại sau."}];
+    }
+  };
+
+  const contacts = createContacts({ config, fetchImpl, now, log, describe });
+
+  // đường dẫn -> [phương thức, hàm kiểm tra đầu vào (query với GET, body với POST), hàm xử lý]
   const endpoints = new Map([
-    ["/send", [parseSendBody, send]],
-    ["/typing", [(raw) => parseTypingBody(raw, config.maxTypingSeconds), typing]],
+    ["/send", ["POST", parseSendBody, send]],
+    ["/typing", ["POST", (raw) => parseTypingBody(raw, config.maxTypingSeconds), typing]],
+    ["/get-all-friends", ["GET", parsePage, withZalo(contacts.friends)]],
+    ["/get-all-groups", ["GET", parsePage, withZalo(contacts.groups)]],
+    ["/search", ["GET", parseSearchQuery, withZalo(contacts.search)]],
+    ["/check-allowed-threads", ["POST", parseCheckBody, withZalo(contacts.checkAllowed)]],
   ]);
 
   async function handle(req, signal) {
@@ -306,23 +392,29 @@ export function createApp(
     if (route === "/health" && (req.method === "GET" || req.method === "HEAD")) return [200, {code: 200, message: "READY"}];
     const endpoint = endpoints.get(route);
     if (!endpoint) return [404, {code: 404, message: "Không tìm thấy."}];
-    if (req.method !== "POST") return [405, {code: 405, message: "Dùng phương thức POST."}];
+    const [method, parse, run] = endpoint;
+    if (req.method !== method) return [405, {code: 405, message: `Dùng phương thức ${method}.`}];
 
     // Xác thực trước khi đọc body
     const token = /^bearer\s+(.+)$/i.exec(req.headers.authorization ?? "")?.[1].trim() ?? "";
     if (!crypto.timingSafeEqual(sha256(token), keyHash)) return [401, {code: 401, message: "❌ Sai hoặc thiếu API key."}];
 
-    const chunks = [];
-    let size = 0;
-    for await (const chunk of req) {
-      size += chunk.length;
-      if (size <= BODY_LIMIT) chunks.push(chunk);
+    let input;
+    if (method === "GET") {
+      input = new URLSearchParams(req.url.slice(route.length));
+    } else {
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size <= BODY_LIMIT) chunks.push(chunk);
+      }
+      if (size > BODY_LIMIT) return [413, {code: 413, message: "❌ Nội dung quá lớn."}];
+      input = Buffer.concat(chunks).toString("utf8");
     }
-    if (size > BODY_LIMIT) return [413, {code: 413, message: "❌ Nội dung quá lớn."}];
 
-    const [parse, run] = endpoint;
-    const body = parse(Buffer.concat(chunks).toString("utf8"));
-    return body.error ? [400, {code: 400, message: `❌ ${body.error}`}] : run(body, signal);
+    const parsed = parse(input);
+    return parsed.error ? [400, {code: 400, message: `❌ ${parsed.error}`}] : run(parsed, signal);
   }
 
   const server = http.createServer(async (req, res) => {
