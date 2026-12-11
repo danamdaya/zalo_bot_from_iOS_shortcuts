@@ -389,6 +389,7 @@ export function createApp(
 
   async function handle(req, signal) {
     const route = req.url.split("?")[0];
+    console.log(route);
     if (route === "/health" && (req.method === "GET" || req.method === "HEAD")) return [200, {code: 200, message: "READY"}];
     const endpoint = endpoints.get(route);
     if (!endpoint) return [404, {code: 404, message: "Không tìm thấy."}];
