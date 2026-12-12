@@ -10,10 +10,7 @@ const AVATAR_MAX_BYTES = 1024 * 1024; // ảnh tải về lớn hơn mức này 
 const AVATAR_MAX_INPUT_PIXELS = 1000 * 1000; // ảnh đại diện thật chỉ cỡ vài trăm pixel mỗi cạnh
 const AVATAR_CACHE_SIZE = 500;
 const LOOKUP_CACHE_SIZE = 100;
-// Mã lỗi Zalo được coi là "không có tài khoản". 216 là mã đã biết khi tra số điện thoại; mã cho username
-// chưa xác minh được, nếu gặp mã khác thì thêm vào đây
-const NOT_FOUND_CODES = new Set([216]);
-const ALL_ALLOWED = "✅ Tất cả đều nằm trong ALLOWED_THREADS.";
+const USER_NOT_FOUND = 216; // mã lỗi mà zca-js coi là "không tìm thấy" trong findUser
 
 const collator = new Intl.Collator("vi");
 
@@ -53,7 +50,7 @@ function isDefaultAvatar(url) {
   }
 }
 
-// getAllFriends và getUserInfo trả kiểu User
+// getAllFriends trả kiểu User
 const toUser = (user) => ({
   userId: String(user.userId),
   userName: user.zaloName || user.username || "",
@@ -63,7 +60,7 @@ const toUser = (user) => ({
   avatarUrl: user.avatar,
 });
 
-// findUser và findUserByUsername trả kiểu khác (uid, zalo_name, display_name)
+// findUser trả kiểu khác (uid, zalo_name, display_name)
 const toFoundUser = (user) => ({
   userId: String(user.uid),
   userName: user.zalo_name || "",
@@ -93,8 +90,8 @@ function remember(map, key, value, limit) {
  * `withZalo(run)` đăng nhập rồi chạy `run(api)`, đổi lỗi Zalo thành mã HTTP.
  */
 export function createContacts({ config, withZalo, fetchImpl, now, log, describe }) {
-  const lookups = []; // thời điểm các lần hỏi Zalo tra số điện thoại / username trong 1 giờ qua
-  const lookupCache = new Map(); // "phone:84…" | "username:abc" -> { at, user } (user = null là không có)
+  const lookups = []; // thời điểm các lần hỏi Zalo tra số điện thoại trong 1 giờ qua
+  const lookupCache = new Map(); // số điện thoại (dạng 84…) -> { at, user } (user = null là không có)
   const avatars = new Map(); // URL ảnh -> Promise<base64 | undefined>. URL chứa mã băm của ảnh nên đổi ảnh là đổi URL
 
   // Nhớ tạm vài phút để lật trang và tìm kiếm không gọi Zalo liên tục
@@ -121,15 +118,6 @@ export function createContacts({ config, withZalo, fetchImpl, now, log, describe
       }
     }
     return groups;
-  }
-
-  async function fetchUsers(api, ids) {
-    const users = [];
-    for (const batch of toBatches(ids)) {
-      const { changed_profiles: profiles } = await api.getUserInfo(batch);
-      users.push(...Object.values(profiles ?? {}).map(toUser));
-    }
-    return users;
   }
 
   const loadFriends = cached(async (api) => {
@@ -239,11 +227,10 @@ export function createContacts({ config, withZalo, fetchImpl, now, log, describe
   const friends = ({ page }) => withZalo(async (api) => listPage(await loadFriends(api), "user", page));
   const groups = ({ page }) => withZalo(async (api) => listPage(await loadGroups(api), "group", page));
 
-  // Hỏi Zalo tra người lạ theo số điện thoại hoặc username. Kết quả (kể cả "không có") được nhớ vài phút,
-  // lần hỏi thật mới tính vào hạn mức vì dò nhiều dễ bị Zalo để ý. Lỗi khác 216 được báo chứ không nuốt.
-  async function lookUp(api, { phone, username }) {
-    const key = phone ? `phone:${phone}` : `username:${username}`;
-    const hit = lookupCache.get(key);
+  // Hỏi Zalo tra người lạ theo số điện thoại. Kết quả (kể cả "không có") được nhớ vài phút, lần hỏi thật mới
+  // tính vào hạn mức vì dò nhiều dễ bị Zalo để ý. Lỗi khác 216 được báo chứ không nuốt.
+  async function lookUp(api, phone) {
+    const hit = lookupCache.get(phone);
     if (hit && now() - hit.at < CACHE_TTL) return { user: hit.user };
 
     while (lookups.length && now() - lookups[0] >= HOUR) lookups.shift();
@@ -252,39 +239,55 @@ export function createContacts({ config, withZalo, fetchImpl, now, log, describe
     }
     lookups.push(now());
     try {
-      const found = await (phone ? api.findUser(phone) : api.findUserByUsername(username));
+      const found = await api.findUser(phone);
       const user = found?.uid ? toFoundUser(found) : null;
-      remember(lookupCache, key, { at: now(), user }, LOOKUP_CACHE_SIZE);
+      remember(lookupCache, phone, { at: now(), user }, LOOKUP_CACHE_SIZE);
       return { user };
     } catch (error) {
       const code = error?.name === "ZcaApiError" ? error.code : null;
-      if (NOT_FOUND_CODES.has(code)) {
-        remember(lookupCache, key, { at: now(), user: null }, LOOKUP_CACHE_SIZE);
+      if (code === USER_NOT_FOUND) {
+        remember(lookupCache, phone, { at: now(), user: null }, LOOKUP_CACHE_SIZE);
         return { user: null };
       }
-      log(`Tra người dùng lỗi: ${describe(error)}`);
-      const what = phone ? "số điện thoại" : "username";
-      return { problem: code ? [502, `Zalo từ chối tra ${what} (mã ${code})`] : [504, "Không tra được trên Zalo, thử lại sau"] };
+      log(`Tra số điện thoại lỗi: ${describe(error)}`);
+      return { problem: code ? [502, `Zalo từ chối tra số điện thoại (mã ${code})`] : [504, "Không tra được trên Zalo, thử lại sau"] };
     }
   }
 
-  async function runSearch(api, { q, page, byUsername }) {
+  async function runSearch(api, { q, page }) {
     const [allFriends, allGroups] = await Promise.all([loadFriends(api), loadGroups(api)]);
 
-    // Theo số điện thoại hoặc username ("@abc"): bạn bè đã có thì dùng luôn, chưa có mới hỏi Zalo
-    const phone = byUsername ? null : toPhone(q);
+    // Theo số điện thoại: bạn bè đã có thì dùng luôn, chưa có mới hỏi Zalo
+    const phone = toPhone(q);
     let found = [];
     let warning; // [mã HTTP, lý do] nếu không tra được trên Zalo
-    if (phone || byUsername) {
-      found = allFriends.filter((friend) =>
-        phone ? friend.phone === phone : friend.username.toLowerCase() === q.toLowerCase(),
-      );
+    if (phone) {
+      found = allFriends.filter((friend) => friend.phone === phone);
       if (!found.length) {
-        const { user, problem } = await lookUp(api, phone ? { phone } : { username: q });
+        const { user, problem } = await lookUp(api, phone);
         warning = problem;
         if (user) found = [allFriends.find((friend) => friend.userId === user.userId) ?? user];
       }
     }
+
+    // Theo tên
+    const needle = fold(q);
+    const byName = [
+      ...allFriends.map((entry) => ({
+        type: "user",
+        entry,
+        name: entry.displayName,
+        score: rank(needle, [entry.displayName, entry.userName], entry.username),
+      })),
+      ...allGroups.map((entry) => ({ type: "group", entry, name: entry.groupName, score: rank(needle, [entry.groupName]) })),
+    ]
+      .filter((match) => match.score < Infinity)
+      .sort((a, b) => a.score - b.score || collator.compare(a.name, b.name));
+
+    const matches = [
+      ...found.map((entry) => ({ type: "user", entry })),
+      ...byName.filter((match) => !found.some((user) => user.userId === match.entry.userId)),
+    ];
 
     // Theo tên (không áp dụng khi đã chỉ định username)
     const needle = fold(q);
@@ -321,44 +324,5 @@ export function createContacts({ config, withZalo, fetchImpl, now, log, describe
 
   const search = (input) => withZalo((api) => runSearch(api, input));
 
-  // Mục nào đã nằm trong ALLOWED_THREADS thì khỏi hỏi Zalo. ID trần (không ghi user:/group:) được coi là
-  // đã cho phép nếu có user:ID hoặc group:ID; muốn so chặt cả loại thì ghi rõ user:/group:
-  const isBlocked = ({ type, id }) =>
-    type
-      ? !config.allowed.has(`${type}:${id}`)
-      : !config.allowed.has(`user:${id}`) && !config.allowed.has(`group:${id}`);
-
-  /** Trong các id được hỏi, trả về thông tin những cái không nằm trong ALLOWED_THREADS. */
-  async function checkAllowed({ threads }) {
-    const blocked = threads.filter(isBlocked);
-    if (!blocked.length) return [200, { code: 200, message: ALL_ALLOWED, results: [] }];
-
-    return withZalo(async (api) => {
-      const [allFriends, allGroups] = await Promise.all([loadFriends(api), loadGroups(api)]);
-      const userById = new Map(allFriends.map((user) => [user.userId, user]));
-      const groupById = new Map(allGroups.map((group) => [group.groupId, group]));
-
-      // id không ghi loại thì tự nhận diện qua danh sách nhóm và danh bạ
-      const items = blocked.map(({ type, id }) => ({
-        id,
-        type: type ?? (groupById.has(id) ? "group" : userById.has(id) ? "user" : null),
-      }));
-
-      // Người chưa kết bạn và nhóm mình không còn tham gia: hỏi thêm Zalo để lấy tên
-      const strangers = items.filter(({ type, id }) => type !== "group" && !userById.has(id));
-      for (const user of await fetchUsers(api, strangers.map(({ id }) => id))) userById.set(user.userId, user);
-      const otherGroups = items.filter(({ type, id }) => type === "group" && !groupById.has(id));
-      for (const group of await fetchGroups(api, otherGroups.map(({ id }) => id))) groupById.set(group.groupId, group);
-
-      const results = items.map(({ type, id }) => {
-        if (type === "group") return { type, groupId: id, groupName: groupById.get(id)?.groupName ?? "" };
-        const user = userById.get(id);
-        if (!type && !user) return { type: "unknown", threadId: id };
-        return { type: "user", userId: id, userName: user?.userName ?? "", displayName: user?.displayName ?? "" };
-      });
-      return [200, { code: 200, message: `⚠️ ${results.length} mục không nằm trong ALLOWED_THREADS.`, results }];
-    });
-  }
-
-  return { friends, groups, search, checkAllowed };
+  return { friends, groups, search };
 }

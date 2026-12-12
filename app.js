@@ -176,10 +176,8 @@ export function parsePage(query) {
 
 /** Kiểm tra ?q= (và ?page=) của GET /search. "@abc" là tìm theo username, giống ô tìm kiếm của Zalo. */
 export function parseSearchQuery(query) {
-  const raw = (query.get("q") ?? "").trim();
-  const byUsername = raw.startsWith("@");
-  const q = byUsername ? raw.slice(1).trim() : raw;
-  if (!q) return { error: "Thiếu từ khoá q, ví dụ /search?q=Lan hoặc /search?q=@username." };
+  const q = (query.get("q") ?? "").trim();
+  if (!q) return { error: "Thiếu từ khoá q, ví dụ /search?q=Lan." };
   if (q.length > 100) return { error: "q dài quá 100 ký tự." };
   if (byUsername && !/^[a-z0-9._]{3,30}$/i.test(q)) {
     return { error: "Username chỉ gồm chữ không dấu, số, dấu chấm và gạch dưới (3-30 ký tự), ví dụ @abc.123." };
@@ -389,17 +387,35 @@ export function createApp(
 
   const contacts = createContacts({ config, withZalo, fetchImpl, now, log, describe });
 
+  // So các id gửi lên với ZALO_ALLOWED_THREADS, không đăng nhập và không hỏi Zalo. ID ghi rõ user:/group:
+  // thì so đúng khoá đó như /send; ID trần được coi là đã cho phép nếu có user:ID hoặc group:ID
+  function checkAllowed({ threads }) {
+    const results = threads
+      .filter(({ type, id }) =>
+        type
+          ? !config.allowed.has(`${type}:${id}`)
+          : !config.allowed.has(`user:${id}`) && !config.allowed.has(`group:${id}`),
+      )
+      .map(({ type, id }) =>
+        type === "user" ? { type, userId: id } : type === "group" ? { type, groupId: id } : { type: "unknown", threadId: id },
+      );
+    const message = results.length
+      ? `⚠️ ${results.length} mục không nằm trong ALLOWED_THREADS.`
+      : "✅ Tất cả đều nằm trong ALLOWED_THREADS.";
+    return [200, {code: 200, message, results}];
+  }
+
   // đường dẫn -> [phương thức, hàm kiểm tra đầu vào (query với GET, body với POST), hàm xử lý]
   // Các đường dẫn danh bạ chỉ chạy khi bật ZALO_ENABLE_DIRECTORY
   const directory = new Map([
     ["/get-all-friends", ["GET", parsePage, contacts.friends]],
     ["/get-all-groups", ["GET", parsePage, contacts.groups]],
     ["/search", ["GET", parseSearchQuery, contacts.search]],
-    ["/check-allowed-threads", ["POST", parseCheckBody, contacts.checkAllowed]],
   ]);
   const endpoints = new Map([
     ["/send", ["POST", parseSendBody, send]],
     ["/typing", ["POST", (raw) => parseTypingBody(raw, config.maxTypingSeconds), typing]],
+    ["/check-allowed-threads", ["POST", parseCheckBody, checkAllowed]],
     ...directory,
   ]);
 
