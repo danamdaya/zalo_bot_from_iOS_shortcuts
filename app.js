@@ -83,6 +83,13 @@ export function loadConfig(env) {
     throw new Error("MAX_LOOKUPS_PER_HOUR phải là số nguyên dương");
   }
 
+  // Phần danh bạ (bạn bè, nhóm, tìm kiếm) mặc định tắt để lộ API key không kéo theo lộ danh bạ
+  const directoryFlag = read("ZALO_ENABLE_DIRECTORY").toLowerCase();
+  if (!/^(|true|false|1|0|yes|no|on|off)$/.test(directoryFlag)) {
+    throw new Error("ENABLE_DIRECTORY phải là true hoặc false");
+  }
+  const enableDirectory = /^(true|1|yes|on)$/.test(directoryFlag);
+
   const names = cookies.map((c) => c.key || c.name);
   const missing = ["zpsid", "zpw_sek"].filter((name) => !names.includes(name));
 
@@ -96,6 +103,7 @@ export function loadConfig(env) {
     maxTypingPerHour,
     maxTypingSeconds,
     maxLookupsPerHour,
+    enableDirectory,
     // Các chuỗi phải che nếu lọt vào thông báo lỗi
     secrets: [apiKey, imei, ...cookies.map((c) => c.value)].filter((s) => s.length >= 6),
     warnings: missing.length ? [`ZALO_COOKIE thiếu ${missing.join(", ")}: có thể đăng nhập thất bại`] : [],
@@ -166,14 +174,18 @@ export function parsePage(query) {
   return { page: Number(text) };
 }
 
-/** Kiểm tra ?q= (và ?page=) của GET /search. */
+/** Kiểm tra ?q= (và ?page=) của GET /search. "@abc" là tìm theo username, giống ô tìm kiếm của Zalo. */
 export function parseSearchQuery(query) {
-  // Trong Zalo, gõ "@abc" là tìm theo username
-  const q = (query.get("q") ?? "").trim().replace(/^@/, "");
-  if (!q) return { error: "Thiếu từ khoá q, ví dụ /search?q=Lan." };
+  const raw = (query.get("q") ?? "").trim();
+  const byUsername = raw.startsWith("@");
+  const q = byUsername ? raw.slice(1).trim() : raw;
+  if (!q) return { error: "Thiếu từ khoá q, ví dụ /search?q=Lan hoặc /search?q=@username." };
   if (q.length > 100) return { error: "q dài quá 100 ký tự." };
+  if (byUsername && !/^[a-z0-9._]{3,30}$/i.test(q)) {
+    return { error: "Username chỉ gồm chữ không dấu, số, dấu chấm và gạch dưới (3-30 ký tự), ví dụ @abc.123." };
+  }
   const { page, error } = parsePage(query);
-  return error ? { error } : { q, page };
+  return error ? { error } : { q, page, byUsername };
 }
 
 /** Kiểm tra body của POST /check-allowed-threads. Mỗi id có dạng 123, user:123 hoặc group:456. */
@@ -351,8 +363,8 @@ export function createApp(
     }
   }
 
-  // Cho các endpoint đọc dữ liệu: đăng nhập rồi chạy `run(api, input)`, đổi lỗi Zalo thành mã HTTP
-  const withZalo = (run) => async (input) => {
+  // Đăng nhập rồi chạy `run(api)`; lỗi Zalo đổi thành mã HTTP như /send. Dùng cho các endpoint danh bạ
+  async function withZalo(run) {
     const current = getSession();
     let api;
     try {
@@ -365,7 +377,7 @@ export function createApp(
       ];
     }
     try {
-      return await run(api, input);
+      return await run(api);
     } catch (error) {
       if (session === current) session = null; // lần sau đăng nhập lại
       log(`Lấy dữ liệu lỗi: ${describe(error)}`);
@@ -373,18 +385,22 @@ export function createApp(
         ? [502, {code: 502, message: `❌ Zalo từ chối (mã ${error.code}).`}]
         : [504, {code: 504, message: "⚠️ Không lấy được dữ liệu, có thể do mạng hoặc Zalo không phản hồi. Thử lại sau."}];
     }
-  };
+  }
 
-  const contacts = createContacts({ config, fetchImpl, now, log, describe });
+  const contacts = createContacts({ config, withZalo, fetchImpl, now, log, describe });
 
   // đường dẫn -> [phương thức, hàm kiểm tra đầu vào (query với GET, body với POST), hàm xử lý]
+  // Các đường dẫn danh bạ chỉ chạy khi bật ZALO_ENABLE_DIRECTORY
+  const directory = new Map([
+    ["/get-all-friends", ["GET", parsePage, contacts.friends]],
+    ["/get-all-groups", ["GET", parsePage, contacts.groups]],
+    ["/search", ["GET", parseSearchQuery, contacts.search]],
+    ["/check-allowed-threads", ["POST", parseCheckBody, contacts.checkAllowed]],
+  ]);
   const endpoints = new Map([
     ["/send", ["POST", parseSendBody, send]],
     ["/typing", ["POST", (raw) => parseTypingBody(raw, config.maxTypingSeconds), typing]],
-    ["/get-all-friends", ["GET", parsePage, withZalo(contacts.friends)]],
-    ["/get-all-groups", ["GET", parsePage, withZalo(contacts.groups)]],
-    ["/search", ["GET", parseSearchQuery, withZalo(contacts.search)]],
-    ["/check-allowed-threads", ["POST", parseCheckBody, withZalo(contacts.checkAllowed)]],
+    ...directory,
   ]);
 
   async function handle(req, signal) {
@@ -398,6 +414,9 @@ export function createApp(
     // Xác thực trước khi đọc body
     const token = /^bearer\s+(.+)$/i.exec(req.headers.authorization ?? "")?.[1].trim() ?? "";
     if (!crypto.timingSafeEqual(sha256(token), keyHash)) return [401, {code: 401, message: "❌ Sai hoặc thiếu API key."}];
+    if (directory.has(route) && !config.enableDirectory) {
+      return [403, {code: 403, message: "❌ Phần danh bạ đang tắt. Đặt ZALO_ENABLE_DIRECTORY=true trên Render để bật."}];
+    }
 
     let input;
     if (method === "GET") {
