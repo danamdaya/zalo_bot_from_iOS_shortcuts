@@ -289,6 +289,27 @@ export function createContacts({ config, withZalo, fetchImpl, now, log, describe
       ...byName.filter((match) => !found.some((user) => user.userId === match.entry.userId)),
     ];
 
+    // Theo tên (không áp dụng khi đã chỉ định username)
+    const needle = fold(q);
+    const byName = byUsername
+      ? []
+      : [
+          ...allFriends.map((entry) => ({
+            type: "user",
+            entry,
+            name: entry.displayName,
+            score: rank(needle, [entry.displayName, entry.userName], entry.username),
+          })),
+          ...allGroups.map((entry) => ({ type: "group", entry, name: entry.groupName, score: rank(needle, [entry.groupName]) })),
+        ]
+          .filter((match) => match.score < Infinity)
+          .sort((a, b) => a.score - b.score || collator.compare(a.name, b.name));
+
+    const matches = [
+      ...found.map((entry) => ({ type: "user", entry })),
+      ...byName.filter((match) => !found.some((user) => user.userId === match.entry.userId)),
+    ];
+
     if (!matches.length && warning) {
       return [warning[0], { code: warning[0], message: `❌ ${warning[1]}.` }];
     }

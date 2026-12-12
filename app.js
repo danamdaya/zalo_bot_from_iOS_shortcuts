@@ -174,13 +174,16 @@ export function parsePage(query) {
   return { page: Number(text) };
 }
 
-/** Kiểm tra ?q= (và ?page=) của GET /search. */
+/** Kiểm tra ?q= (và ?page=) của GET /search. "@abc" là tìm theo username, giống ô tìm kiếm của Zalo. */
 export function parseSearchQuery(query) {
   const q = (query.get("q") ?? "").trim();
   if (!q) return { error: "Thiếu từ khoá q, ví dụ /search?q=Lan." };
   if (q.length > 100) return { error: "q dài quá 100 ký tự." };
+  if (byUsername && !/^[a-z0-9._]{3,30}$/i.test(q)) {
+    return { error: "Username chỉ gồm chữ không dấu, số, dấu chấm và gạch dưới (3-30 ký tự), ví dụ @abc.123." };
+  }
   const { page, error } = parsePage(query);
-  return error ? { error } : { q, page };
+  return error ? { error } : { q, page, byUsername };
 }
 
 /** Kiểm tra body của POST /check-allowed-threads. Mỗi id có dạng 123, user:123 hoặc group:456. */
