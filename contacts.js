@@ -18,13 +18,13 @@ const collator = new Intl.Collator("vi");
 const fold = (text) =>
   text.normalize("NFD").replace(/\p{M}/gu, "").replace(/đ/gi, "d").replace(/\s+/g, " ").trim().toLowerCase();
 
+// Cả ba tham số đã qua fold() (để tìm nhiều từ khoá mà danh bạ chỉ phải bỏ dấu một lần).
 // 0: trùng khít (hoặc đúng username), 1: khớp đầu một từ, 2: khớp giữa chừng, Infinity: không khớp.
 // Username chỉ so đúng nguyên chuỗi: nhiều username do Zalo tự sinh nên khớp một phần sẽ ra kết quả vô nghĩa
 function rank(needle, names, username = "") {
-  if (username && fold(username) === needle) return 0;
+  if (username && username === needle) return 0;
   return Math.min(
-    ...names.map((name) => {
-      const text = fold(name);
+    ...names.map((text) => {
       if (text === needle) return 0;
       if (` ${text}`.includes(` ${needle}`)) return 1;
       return text.includes(needle) ? 2 : Infinity;
@@ -254,51 +254,102 @@ export function createContacts({ config, withZalo, fetchImpl, now, log, describe
     }
   }
 
-  async function runSearch(api, { q, page }) {
+  // `terms` là các từ khoá đã tách sẵn (xem parseSearchQuery). Mỗi từ khoá được tìm như một lần /search riêng rồi
+  // gộp thành một danh sách: ai khớp nhiều từ khoá thì chỉ hiện một lần, xếp theo lần khớp tốt nhất (số điện thoại,
+  // rồi trùng khít, khớp đầu từ, khớp giữa chừng; bằng điểm thì theo thứ tự từ khoá, cuối cùng theo tên).
+  // Từ 2 từ khoá trở lên thì mỗi kết quả có thêm `matched` (những từ khoá nó khớp) và phản hồi có thêm `notFound`
+  // (những từ khoá không ra kết quả nào, tính trên mọi trang). Chỉ một từ khoá thì phản hồi y như trước.
+  async function runSearch(api, { terms, page }) {
     const [allFriends, allGroups] = await Promise.all([loadFriends(api), loadGroups(api)]);
 
-    // Theo số điện thoại: bạn bè đã có thì dùng luôn, chưa có mới hỏi Zalo
-    const phone = toPhone(q);
-    let found = [];
-    let warning; // [mã HTTP, lý do] nếu không tra được trên Zalo
-    if (phone) {
-      found = allFriends.filter((friend) => friend.phone === phone);
-      if (!found.length) {
-        const { user, problem } = await lookUp(api, phone);
-        warning = problem;
-        if (user) found = [allFriends.find((friend) => friend.userId === user.userId) ?? user];
-      }
-    }
-
-    // Theo tên
-    const needle = fold(q);
-    const byName = [
+    // Bỏ dấu và hoa/thường một lần cho cả danh bạ, dùng chung cho mọi từ khoá
+    const candidates = [
       ...allFriends.map((entry) => ({
         type: "user",
         entry,
         name: entry.displayName,
-        score: rank(needle, [entry.displayName, entry.userName], entry.username),
+        names: [fold(entry.displayName), fold(entry.userName)],
+        username: fold(entry.username),
       })),
-      ...allGroups.map((entry) => ({ type: "group", entry, name: entry.groupName, score: rank(needle, [entry.groupName]) })),
-    ]
-      .filter((match) => match.score < Infinity)
-      .sort((a, b) => a.score - b.score || collator.compare(a.name, b.name));
-
-    const matches = [
-      ...found.map((entry) => ({ type: "user", entry })),
-      ...byName.filter((match) => !found.some((user) => user.userId === match.entry.userId)),
+      ...allGroups.map((entry) => ({
+        type: "group",
+        entry,
+        name: entry.groupName,
+        names: [fold(entry.groupName)],
+        username: "",
+      })),
     ];
 
-    if (!matches.length && warning) {
-      return [warning[0], { code: warning[0], message: `❌ ${warning[1]}.` }];
+    // Các từ khoá giống nhau sau khi bỏ dấu ("Nam", "nam", "nấm") chỉ tìm một lần
+    const queries = [];
+    for (const term of terms) {
+      const needle = fold(term);
+      if (!queries.some((query) => query.needle === needle)) queries.push({ term, needle });
+    }
+    const multi = queries.length > 1;
+
+    const hits = new Map(); // "user:123" hoặc "group:456" -> kết quả tốt nhất của người/nhóm đó
+    const warnings = []; // [mã HTTP, lý do] cho mỗi lần không tra được trên Zalo
+
+    for (const [order, { term, needle }] of queries.entries()) {
+      if (!needle) continue; // chỉ toàn dấu kết hợp thì khớp mọi thứ, bỏ qua
+
+      // Khớp lại thì giữ điểm tốt hơn; bằng điểm thì giữ từ khoá đứng trước
+      const add = (type, entry, name, score) => {
+        const key = `${type}:${type === "user" ? entry.userId : entry.groupId}`;
+        let hit = hits.get(key);
+        if (!hit) {
+          hit = { type, entry, name, score, order, matched: [] };
+          hits.set(key, hit);
+        } else if (score < hit.score) {
+          Object.assign(hit, { score, order });
+        }
+        if (!hit.matched.includes(term)) hit.matched.push(term);
+      };
+
+      // Theo số điện thoại: bạn bè đã có thì dùng luôn, chưa có mới hỏi Zalo. Điểm -1: đứng trên mọi kết quả theo tên
+      const phone = toPhone(term);
+      if (phone) {
+        let found = allFriends.filter((friend) => friend.phone === phone);
+        if (!found.length) {
+          const { user, problem } = await lookUp(api, phone);
+          if (problem) warnings.push(problem);
+          if (user) found = [allFriends.find((friend) => friend.userId === user.userId) ?? user];
+        }
+        for (const entry of found) add("user", entry, entry.displayName, -1);
+      }
+
+      // Theo tên
+      for (const { type, entry, name, names, username } of candidates) {
+        const score = rank(needle, names, username);
+        if (score < Infinity) add(type, entry, name, score);
+      }
+    }
+
+    const matches = [...hits.values()].sort(
+      (a, b) => a.score - b.score || a.order - b.order || collator.compare(a.name, b.name),
+    );
+    const reasons = [...new Set(warnings.map(([, reason]) => reason))].join("; ");
+
+    if (!matches.length && warnings.length) {
+      const [status] = warnings[0];
+      return [status, { code: status, message: `❌ ${reasons}.` }];
     }
     const { info, items } = paginate(matches, page);
     const results = await Promise.all(
-      items.map(async ({ type, entry }) => ({ type, ...(await present[type](entry)) })),
+      items.map(async ({ type, entry, matched }) => ({
+        type,
+        ...(await present[type](entry)),
+        ...(multi ? { matched } : {}),
+      })),
     );
+    const matchedTerms = new Set(matches.flatMap((match) => match.matched));
+    const notFound = queries.map((query) => query.term).filter((term) => !matchedTerms.has(term));
+
     let message = matches.length ? `✅ Tìm thấy ${matches.length} kết quả.` : "Không tìm thấy kết quả nào.";
-    if (warning) message += ` ⚠️ ${warning[1]}.`;
-    return [200, { code: 200, message, ...info, results }];
+    if (multi && matches.length && notFound.length) message += ` ⚠️ Không có kết quả cho: ${notFound.join(", ")}.`;
+    if (warnings.length) message += ` ⚠️ ${reasons}.`;
+    return [200, { code: 200, message, ...info, ...(multi ? { notFound } : {}), results }];
   }
 
   const search = (input) => withZalo((api) => runSearch(api, input));
