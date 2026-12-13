@@ -11,6 +11,8 @@ const HOUR = 60 * 60_000;
 const TYPING_INTERVAL = 1000; // Zalo gửi một sự kiện "đang nhập" mỗi giây khi đang gõ
 const DEFAULT_MAX_TYPING_SECONDS = 30;
 const MAX_CHECK_IDS = 100;
+const MAX_SEARCH_TERMS = 10; // số từ khoá tối đa trong một lần /search
+const MAX_SEARCH_TERM_LENGTH = 100; // ký tự mỗi từ khoá
 
 const sha256 = (value) => crypto.createHash("sha256").update(value).digest();
 
@@ -174,13 +176,24 @@ export function parsePage(query) {
   return { page: Number(text) };
 }
 
-/** Kiểm tra ?q= (và ?page=) của GET /search. */
+/**
+ * Kiểm tra ?q= (và ?page=) của GET /search. q gồm một hay nhiều từ khoá cách nhau bằng dấu phẩy (chấm phẩy
+ * hoặc xuống dòng cũng được), ví dụ q=nam,long,nhóm lớp 12a4. Trả về `terms`: các từ khoá đã cắt khoảng trắng.
+ */
 export function parseSearchQuery(query) {
-  const q = (query.get("q") ?? "").trim();
-  if (!q) return { error: "Thiếu từ khoá q, ví dụ /search?q=Lan." };
-  if (q.length > 100) return { error: "q dài quá 100 ký tự." };
+  const terms = (query.get("q") ?? "")
+    .split(/[,;\n]/)
+    .map((term) => term.trim())
+    .filter(Boolean);
+  if (!terms.length) return { error: "Thiếu từ khoá q, ví dụ /search?q=Lan." };
+  if (terms.length > MAX_SEARCH_TERMS) {
+    return { error: `q tối đa ${MAX_SEARCH_TERMS} từ khoá, cách nhau bằng dấu phẩy.` };
+  }
+  if (terms.some((term) => term.length > MAX_SEARCH_TERM_LENGTH)) {
+    return { error: `Mỗi từ khoá trong q dài quá ${MAX_SEARCH_TERM_LENGTH} ký tự.` };
+  }
   const { page, error } = parsePage(query);
-  return error ? { error } : { q, page };
+  return error ? { error } : { terms, page };
 }
 
 /** Kiểm tra body của POST /check-allowed-threads. Mỗi id có dạng 123, user:123 hoặc group:456. */
