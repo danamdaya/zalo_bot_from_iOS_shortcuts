@@ -254,7 +254,7 @@ export function createContacts({ config, withZalo, fetchImpl, now, log, describe
     }
   }
 
-  // `terms` là các từ khoá đã tách sẵn (xem parseSearchQuery). Mỗi từ khoá được tìm như một lần /search riêng rồi
+  // `terms` là các từ khoá đã tách sẵn (xem parseSearchBody). Mỗi từ khoá được tìm như một lần /search riêng rồi
   // gộp thành một danh sách: ai khớp nhiều từ khoá thì chỉ hiện một lần, xếp theo lần khớp tốt nhất (số điện thoại,
   // rồi trùng khít, khớp đầu từ, khớp giữa chừng; bằng điểm thì theo thứ tự từ khoá, cuối cùng theo tên).
   // Từ 2 từ khoá trở lên thì mỗi kết quả có thêm `matched` (những từ khoá nó khớp) và phản hồi có thêm `notFound`
