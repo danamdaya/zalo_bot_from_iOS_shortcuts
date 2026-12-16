@@ -169,31 +169,42 @@ export function parseTypingBody(raw, maxSeconds = DEFAULT_MAX_TYPING_SECONDS) {
   return { type, threadId, seconds };
 }
 
-/** Kiểm tra ?page= của GET /get-all-friends và /get-all-groups, bỏ trống là trang 1. */
-export function parsePage(query) {
-  const text = (query.get("page") ?? "").trim() || "1";
+// Số trang dạng văn bản (query, JSON) hoặc dạng số (JSON), bỏ trống là trang 1
+function checkPage(value) {
+  const text = typeof value === "number" ? String(value) : typeof value === "string" ? value.trim() || "1" : "";
   if (!/^[1-9]\d{0,5}$/.test(text)) return { error: "page phải là số nguyên từ 1 trở lên." };
   return { page: Number(text) };
 }
 
+/** Kiểm tra ?page= của GET /get-all-friends và /get-all-groups, bỏ trống là trang 1. */
+export function parsePage(query) {
+  return checkPage(query.get("page") ?? "");
+}
+
 /**
- * Kiểm tra ?q= (và ?page=) của GET /search. q gồm một hay nhiều từ khoá cách nhau bằng dấu phẩy (chấm phẩy
- * hoặc xuống dòng cũng được), ví dụ q=nam,long,nhóm lớp 12a4. Trả về `terms`: các từ khoá đã cắt khoảng trắng.
+ * Kiểm tra body của POST /search: q và page (không bắt buộc). q gồm một hay nhiều từ khoá cách nhau bằng dấu phẩy
+ * (chấm phẩy hoặc xuống dòng cũng được), ví dụ {"q": "nam,long,nhóm lớp 12a4"}. Trả về `terms`: các từ khoá đã
+ * cắt khoảng trắng.
  */
-export function parseSearchQuery(query) {
-  const terms = (query.get("q") ?? "")
+export function parseSearchBody(raw) {
+  const { fields, error } = parseFields(raw);
+  if (error) return { error };
+  const q = fields.q ?? "";
+  // Kiểu Số làm mất số 0 đầu của số điện thoại
+  if (typeof q !== "string") return { error: "q phải là kiểu Văn bản (không dùng kiểu Số)." };
+  const terms = q
     .split(/[,;\n]/)
     .map((term) => term.trim())
     .filter(Boolean);
-  if (!terms.length) return { error: "Thiếu từ khoá q, ví dụ /search?q=Lan." };
+  if (!terms.length) return { error: 'Thiếu từ khoá q, ví dụ {"q": "Lan"}.' };
   if (terms.length > MAX_SEARCH_TERMS) {
     return { error: `q tối đa ${MAX_SEARCH_TERMS} từ khoá, cách nhau bằng dấu phẩy.` };
   }
   if (terms.some((term) => term.length > MAX_SEARCH_TERM_LENGTH)) {
     return { error: `Mỗi từ khoá trong q dài quá ${MAX_SEARCH_TERM_LENGTH} ký tự.` };
   }
-  const { page, error } = parsePage(query);
-  return error ? { error } : { terms, page };
+  const { page, error: pageError } = checkPage(fields.page ?? "");
+  return pageError ? { error: pageError } : { terms, page };
 }
 
 /** Kiểm tra body của POST /check-allowed-threads. Mỗi id có dạng 123, user:123 hoặc group:456. */
@@ -420,7 +431,7 @@ export function createApp(
   const directory = new Map([
     ["/get-all-friends", ["GET", parsePage, contacts.friends]],
     ["/get-all-groups", ["GET", parsePage, contacts.groups]],
-    ["/search", ["GET", parseSearchQuery, contacts.search]],
+    ["/search", ["POST", parseSearchBody, contacts.search]],
   ]);
   const endpoints = new Map([
     ["/send", ["POST", parseSendBody, send]],
